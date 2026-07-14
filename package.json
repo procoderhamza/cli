@@ -5,7 +5,9 @@
   "main": "index.js",
   "type": "module",
   "bin": {
-    "omni": "./index.js"
+    "omni": "./index.js",
+    "ai": "./index.js",
+    "chat": "./index.js"
   },
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1"
