@@ -6,7 +6,6 @@ import chalk from 'chalk';
 import ora from 'ora';
 import inquirer from 'inquirer';
 
-// Initialize the GoogleGenAI instance lazily
 let aiInstance = null;
 
 function getAI() {
@@ -21,9 +20,6 @@ function getAI() {
 
 /**
  * Basic content generator.
- * @param {string} prompt 
- * @param {object} options 
- * @returns {Promise<string>}
  */
 export async function getGeminiResponse(prompt, options = {}) {
   const ai = getAI();
@@ -47,24 +43,30 @@ export async function getGeminiResponse(prompt, options = {}) {
 }
 
 /**
- * Runs the interactive AI Agent Loop:
- * 1. Scans workspace.
- * 2. Asks AI which files it needs to read.
- * 3. Reads files and sends complete context to AI.
- * 4. AI returns explanation, files to write, and commands to run.
- * 5. Applies changes and runs commands with user confirmation.
+ * Runs the interactive AI Agent Loop for a single turn.
+ * Supports conversation history for REPL mode.
+ * @param {string} userPrompt The latest user input.
+ * @param {Array<{role: 'user'|'model', text: string}>} chatHistory Conversation history.
+ * @returns {Promise<string>} The AI's text explanation/response for this turn.
  */
-export async function runAgentLoop(userPrompt) {
+export async function runAgentLoop(userPrompt, chatHistory = []) {
   let spinner;
   try {
     const osType = process.platform === 'win32' ? 'Windows' : process.platform === 'darwin' ? 'macOS' : 'Linux';
     const cwd = process.cwd();
     const filesSummary = getWorkspaceSummary(cwd);
 
-    spinner = ora('AI is analyzing workspace files...').start();
+    spinner = ora('Analyzing project files...').start();
 
-    // --- STEP 1: Determine which files to read ---
+    // --- STEP 1: Decide which files to read ---
+    // Format history as context for file selector
+    let historyContext = '';
+    if (chatHistory.length > 0) {
+      historyContext = 'Conversation History:\n' + chatHistory.map(h => `${h.role === 'user' ? 'User' : 'AI'}: ${h.text}`).join('\n') + '\n\n';
+    }
+
     const fileSelectionPrompt = `
+${historyContext}
 The user is asking the following query in their terminal:
 "${userPrompt}"
 
@@ -74,7 +76,7 @@ Current Working Directory: ${cwd}
 Here is the list of readable files in their project workspace:
 ${filesSummary}
 
-Determine which files from the list you need to read the full contents of to answer their request, write code, or execute commands.
+Based on the conversation history and the latest user query, determine which files from the list you need to read the full contents of.
 You should only request files that are highly relevant to the query. Keep it under 5-10 files.
 You MUST respond ONLY with a JSON array of relative file paths to read.
 Example: ["src/index.js", "package.json"]
@@ -89,11 +91,10 @@ If no files need to be read, return an empty array: [].
       });
       filesToRead = JSON.parse(selectionResponse);
     } catch (e) {
-      // Fallback: if JSON parsing fails, assume empty
       filesToRead = [];
     }
 
-    // --- STEP 2: Read file contents and create final context ---
+    // --- STEP 2: Read file contents ---
     let filesContext = '';
     if (Array.isArray(filesToRead) && filesToRead.length > 0) {
       spinner.text = `Reading ${filesToRead.length} files...`;
@@ -107,26 +108,45 @@ If no files need to be read, return an empty array: [].
       }
     }
 
-    // --- STEP 3: Get final solution ---
-    spinner.text = 'AI is planning changes and commands...';
+    // --- STEP 3: Get final solution using content generation ---
+    spinner.text = 'Omni is thinking...';
 
-    const agentPrompt = `
-The user wants to perform this task in their terminal:
-"${userPrompt}"
+    // Build the contents array including history
+    const contents = [];
+    
+    // Add history turns (Gemini API expects role 'user' and 'model')
+    chatHistory.forEach(turn => {
+      contents.push({
+        role: turn.role,
+        parts: [{ text: turn.text }]
+      });
+    });
 
-Operating System: ${osType}
-Current Working Directory: ${cwd}
-
-Here is the structure of files in their workspace:
+    // Add current turn prompt with the file contexts injected
+    const currentPromptWithContext = `
+Workspace files:
 ${filesSummary}
 
-Here is the content of the relevant files that you requested to read:
+Contents of requested files:
 ${filesContext || 'No files were requested/read.'}
 
-Your job is to solve the user's task. You can:
-1. Explain the solution or answer their question.
-2. Propose creating or modifying files in their workspace.
-3. Propose executing shell commands (installing packages, running scripts, compiling, testing, etc.).
+User prompt:
+"${userPrompt}"
+`;
+
+    contents.push({
+      role: 'user',
+      parts: [{ text: currentPromptWithContext }]
+    });
+
+    const ai = getAI();
+    const response = await ai.models.generateContent({
+      model: 'gemini-2.5-flash',
+      contents: contents,
+      config: {
+        systemInstruction: `You are Omni, an agentic terminal developer.
+Solve the user's task. You can explain the solution, propose file creations/edits, or execute shell commands.
+Your workspace OS is ${osType} and current directory is ${cwd}.
 
 You MUST respond ONLY with a JSON object in the following format:
 {
@@ -143,24 +163,18 @@ You MUST respond ONLY with a JSON object in the following format:
       "explanation": "brief explanation of what this command does"
     }
   ]
-}
-
-Ensure that your output contains ONLY this JSON structure. Do not wrap in markdown code blocks.
-`;
-
-    const solutionResponse = await getGeminiResponse(agentPrompt, {
-      systemInstruction: "You are an agentic terminal developer. Generate solutions, file edits, and commands to run. Output ONLY valid JSON matching the schema.",
-      jsonMode: true
+}`,
+        responseMimeType: 'application/json'
+      }
     });
 
     spinner.stop();
 
-    const solution = JSON.parse(solutionResponse);
+    const solution = JSON.parse(response.text);
 
     // Print the explanation
     console.log('\n' + chalk.blue.bold('━'.repeat(50)));
-    console.log(chalk.cyan.bold('AI Response:'));
-    console.log(chalk.white(solution.explanation));
+    console.log(solution.explanation);
     console.log(chalk.blue.bold('━'.repeat(50)) + '\n');
 
     // --- STEP 4: Handle File Writes ---
@@ -176,7 +190,7 @@ Ensure that your output contains ONLY this JSON structure. Do not wrap in markdo
         {
           type: 'confirm',
           name: 'confirmWrite',
-          message: 'Do you want the AI to write these file changes?',
+          message: 'Apply these file changes?',
           default: true
         }
       ]);
@@ -184,9 +198,9 @@ Ensure that your output contains ONLY this JSON structure. Do not wrap in markdo
       if (answers.confirmWrite) {
         for (const fileEdit of solution.filesToWrite) {
           writeFileContent(fileEdit.path, fileEdit.content, cwd);
-          console.log(chalk.green(`  Wrote file: ${fileEdit.path}`));
+          console.log(chalk.green(`  Wrote: ${fileEdit.path}`));
         }
-        console.log(chalk.green('File changes applied successfully.\n'));
+        console.log(chalk.green('Files updated successfully.\n'));
       } else {
         console.log(chalk.yellow('File changes skipped.\n'));
       }
@@ -194,7 +208,7 @@ Ensure that your output contains ONLY this JSON structure. Do not wrap in markdo
 
     // --- STEP 5: Handle Command Executions ---
     if (solution.commandsToRun && solution.commandsToRun.length > 0) {
-      console.log(chalk.yellow.bold('Proposed Commands to Run:'));
+      console.log(chalk.yellow.bold('Proposed Commands:'));
       solution.commandsToRun.forEach((cmdObj, idx) => {
         console.log(`  ${idx + 1}. Command: ${chalk.yellow(cmdObj.command)}`);
         console.log(`     Explanation: ${cmdObj.explanation}`);
@@ -209,24 +223,17 @@ Ensure that your output contains ONLY this JSON structure. Do not wrap in markdo
           });
         } catch (err) {
           if (err.message === 'USER_CANCELLED') {
-            console.log(chalk.yellow('Execution sequence halted by user.'));
+            console.log(chalk.yellow('Halted execution.'));
             break;
           } else {
             console.log(chalk.red(`Command failed: ${err.message}`));
-            // Offer troubleshooting
             try {
-              console.log(chalk.cyan('Asking AI to troubleshoot...'));
-              const troubleshootingPrompt = `
-The command: "${cmdObj.command}" failed during the task: "${userPrompt}"
-Error output:
-${err.stderr || err.message}
-
-Please analyze this error and return a corrected command or steps to fix. Keep it brief.
-`;
-              const tsText = await getGeminiResponse(troubleshootingPrompt, {
-                systemInstruction: "You are a troubleshooting assistant. Give brief advice."
+              console.log(chalk.cyan('Troubleshooting...'));
+              const tsPrompt = `The command "${cmdObj.command}" failed with error:\n${err.stderr || err.message}\nProvide brief advice to fix.`;
+              const tsText = await getGeminiResponse(tsPrompt, {
+                systemInstruction: "You are a troubleshooting assistant. Keep it short."
               });
-              console.log(chalk.red.bold('Troubleshooting suggestion:\n') + tsText);
+              console.log(chalk.red.bold('Troubleshooting Suggestion:\n') + tsText);
             } catch (e) {}
             break;
           }
@@ -234,14 +241,17 @@ Please analyze this error and return a corrected command or steps to fix. Keep i
       }
     }
 
+    return solution.explanation;
+
   } catch (error) {
     if (spinner) spinner.stop();
     if (error.message === 'API_KEY_MISSING') {
       console.log(chalk.red.bold('\nError: Gemini API Key is not configured.'));
       console.log(`Please run: ${chalk.yellow('omni config')} to set your API key.`);
     } else {
-      console.log(chalk.red.bold('\nAn error occurred in the agent loop:'));
+      console.log(chalk.red.bold('\nAn error occurred:'));
       console.log(chalk.red(error.stack || error.message));
     }
+    throw error;
   }
 }

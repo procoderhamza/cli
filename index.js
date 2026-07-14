@@ -15,36 +15,7 @@ program
   .description('AI-powered terminal assistant to install apps, dependencies, run projects, and write code.')
   .version('1.0.0');
 
-// 1. Ask command
-program
-  .command('ask')
-  .argument('<prompt...>', 'The question or action you want the AI to perform')
-  .description('Ask the AI to perform a task, write files, search files, or explain concepts')
-  .action(async (promptParts) => {
-    const prompt = promptParts.join(' ');
-    await runAgentLoop(prompt);
-  });
-
-// 2. Install command
-program
-  .command('install')
-  .argument('<target>', 'The application or dependency to install (e.g., git, express, python)')
-  .option('-y, --yes', 'Auto-approve the installation command', false)
-  .description('Install a system application (via winget/brew/apt) or project dependency (via npm/pip)')
-  .action(async (target, options) => {
-    await installTarget(target, options);
-  });
-
-// 3. Run command
-program
-  .command('run')
-  .argument('[command]', 'Optional specific command to run')
-  .description('Detect project type, list startup scripts, and run the project')
-  .action(async (command) => {
-    await runProject(command);
-  });
-
-// 4. Config command
+// 1. Config command
 program
   .command('config')
   .description('Configure the Gemini API Key')
@@ -84,15 +55,76 @@ program
     }
   });
 
-// Default behavior when running with no commands or unrecognized command
-program.on('command:*', () => {
-  console.error(chalk.red(`Invalid command: ${program.args.join(' ')}\nSee --help for a list of available commands.`));
-  process.exit(1);
-});
+// 2. Install command
+program
+  .command('install')
+  .argument('<target>', 'The application or dependency to install (e.g., git, express, python)')
+  .option('-y, --yes', 'Auto-approve the installation command', false)
+  .description('Install a system application (via winget/brew/apt) or project dependency (via npm/pip)')
+  .action(async (target, options) => {
+    await installTarget(target, options);
+  });
 
-// Fallback to help if no arguments are provided
-if (process.argv.length <= 2) {
-  program.help();
+// 3. Run command
+program
+  .command('run')
+  .argument('[command]', 'Optional specific command to run')
+  .description('Detect project type, list startup scripts, and run the project')
+  .action(async (command) => {
+    await runProject(command);
+  });
+
+// 4. Default / Fallback root command: Direct prompt or interactive chat loop
+program
+  .argument('[prompt...]', 'Write a prompt directly, or leave empty to enter interactive chat')
+  .action(async (promptParts) => {
+    if (!promptParts || promptParts.length === 0) {
+      await startRepl();
+    } else {
+      const prompt = promptParts.join(' ');
+      await runAgentLoop(prompt);
+    }
+  });
+
+/**
+ * Starts the interactive chat session (REPL mode).
+ */
+async function startRepl() {
+  console.log(chalk.blue.bold('\n┌' + '─'.repeat(58) + '┐'));
+  console.log(chalk.blue.bold('│') + chalk.cyan.bold('                OMNI AI TERMINAL ASSISTANT                ') + chalk.blue.bold('│'));
+  console.log(chalk.blue.bold('│') + chalk.white('   Type your request, ask questions, or run projects.     ') + chalk.blue.bold('│'));
+  console.log(chalk.blue.bold('│') + chalk.gray('   Type "exit" or "quit" to close the session.            ') + chalk.blue.bold('│'));
+  console.log(chalk.blue.bold('└' + '─'.repeat(58) + '┘\n'));
+
+  const chatHistory = [];
+
+  while (true) {
+    const answers = await inquirer.prompt([
+      {
+        type: 'input',
+        name: 'userInput',
+        message: chalk.cyan.bold('omni >'),
+        prefix: ''
+      }
+    ]);
+
+    const input = answers.userInput.trim();
+    if (!input) continue;
+
+    if (input.toLowerCase() === 'exit' || input.toLowerCase() === 'quit') {
+      console.log(chalk.green('\nGoodbye!\n'));
+      break;
+    }
+
+    try {
+      const response = await runAgentLoop(input, chatHistory);
+      // Append to local conversational history for subsequent turns
+      chatHistory.push({ role: 'user', text: input });
+      chatHistory.push({ role: 'model', text: response });
+    } catch (e) {
+      // runAgentLoop handles printing error logs, just continue the REPL loop
+    }
+  }
 }
 
 program.parse(process.argv);
