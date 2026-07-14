@@ -2,6 +2,8 @@ import { GoogleGenAI } from '@google/genai';
 import { getApiKey } from './config.js';
 import { getWorkspaceSummary, readFileContent, writeFileContent } from './workspace.js';
 import { executeCommand } from './executor.js';
+import fs from 'fs';
+import path from 'path';
 import chalk from 'chalk';
 import ora from 'ora';
 import inquirer from 'inquirer';
@@ -43,215 +45,173 @@ export async function getGeminiResponse(prompt, options = {}) {
 }
 
 /**
- * Runs the interactive AI Agent Loop for a single turn.
- * Supports conversation history for REPL mode.
- * @param {string} userPrompt The latest user input.
- * @param {Array<{role: 'user'|'model', text: string}>} chatHistory Conversation history.
- * @returns {Promise<string>} The AI's text explanation/response for this turn.
+ * Runs the autonomous AI Agent Loop (Tool-Use REPL).
+ * Iteratively reasons, calls tools, and executes them until completion.
+ * @param {string} userPrompt The task requested by the user.
+ * @param {Array<{role: 'user'|'model', text: string}>} chatHistory Conversational context.
+ * @returns {Promise<string>} Final execution outcome summary.
  */
 export async function runAgentLoop(userPrompt, chatHistory = []) {
-  let spinner;
-  try {
-    const osType = process.platform === 'win32' ? 'Windows' : process.platform === 'darwin' ? 'macOS' : 'Linux';
-    const cwd = process.cwd();
+  const osType = process.platform === 'win32' ? 'Windows' : process.platform === 'darwin' ? 'macOS' : 'Linux';
+  const cwd = process.cwd();
+  
+  const agentSessionHistory = [];
+  let finished = false;
+  let turn = 0;
+  const maxTurns = 15;
+  let lastResultText = "Agent session initialized.";
+
+  while (!finished && turn < maxTurns) {
+    turn++;
     const filesSummary = getWorkspaceSummary(cwd);
+    const spinner = ora(`Omni is thinking (Turn ${turn})...`).start();
 
-    spinner = ora('Analyzing project files...').start();
+    // Context including the history of the conversation and agent session steps
+    const historySection = chatHistory.length > 0 
+      ? `Conversational History:\n${chatHistory.map(h => `${h.role === 'user' ? 'User' : 'AI'}: ${h.text}`).join('\n')}\n\n`
+      : '';
 
-    // --- STEP 1: Decide which files to read ---
-    // Format history as context for file selector
-    let historyContext = '';
-    if (chatHistory.length > 0) {
-      historyContext = 'Conversation History:\n' + chatHistory.map(h => `${h.role === 'user' ? 'User' : 'AI'}: ${h.text}`).join('\n') + '\n\n';
-    }
+    const agentHistorySection = agentSessionHistory.length > 0
+      ? `Current Agent Session Steps:\n${agentSessionHistory.map((s, i) => `Step ${i+1}:\nThought: ${s.thought}\nTool: ${s.tool}\nResult Summary: ${s.result.substring(0, 300)}${s.result.length > 300 ? '...' : ''}`).join('\n\n')}\n\n`
+      : '';
 
-    const fileSelectionPrompt = `
-${historyContext}
-The user is asking the following query in their terminal:
-"${userPrompt}"
-
-Operating System: ${osType}
-Current Working Directory: ${cwd}
-
-Here is the list of readable files in their project workspace:
+    const prompt = `
+${historySection}
+${agentHistorySection}
+Current Workspace Files:
 ${filesSummary}
 
-Based on the conversation history and the latest user query, determine which files from the list you need to read the full contents of.
-You should only request files that are highly relevant to the query. Keep it under 5-10 files.
-You MUST respond ONLY with a JSON array of relative file paths to read.
-Example: ["src/index.js", "package.json"]
-If no files need to be read, return an empty array: [].
+User Request: "${userPrompt}"
+Last Tool Output:
+${lastResultText}
+
+Based on the goal and history, decide the next action. You can read/write files, run commands, list files, or finish.
+You must choose one tool call. Respond ONLY with a JSON object in this format:
+{
+  "thought": "your step-by-step reasoning about why you need this tool and what you're doing next",
+  "toolCall": {
+    "name": "read_file" | "write_file" | "run_command" | "list_dir" | "finish",
+    "arguments": {
+      // read_file: { "path": "relative/path" }
+      // write_file: { "path": "relative/path", "content": "complete new content of file" }
+      // run_command: { "command": "terminal command to run", "explanation": "description of what it does" }
+      // list_dir: { "path": "relative/path" }
+      // finish: { "message": "summary of what was achieved and final response to the user" }
+    }
+  }
+}
 `;
 
-    let filesToRead = [];
+    let responseText;
     try {
-      const selectionResponse = await getGeminiResponse(fileSelectionPrompt, {
-        systemInstruction: "You are a file selection assistant. Output ONLY a valid JSON array of relative file paths. Do not wrap in markdown code blocks.",
+      responseText = await getGeminiResponse(prompt, {
+        systemInstruction: `You are Omni, an autonomous terminal coding agent. Solve the user's task by recursively invoking tools. Output ONLY valid JSON matching the schema.`,
         jsonMode: true
       });
-      filesToRead = JSON.parse(selectionResponse);
     } catch (e) {
-      filesToRead = [];
+      spinner.stop();
+      console.log(chalk.red(`AI generation error: ${e.message}`));
+      break;
     }
-
-    // --- STEP 2: Read file contents ---
-    let filesContext = '';
-    if (Array.isArray(filesToRead) && filesToRead.length > 0) {
-      spinner.text = `Reading ${filesToRead.length} files...`;
-      for (const filePath of filesToRead) {
-        try {
-          const content = readFileContent(filePath, cwd);
-          filesContext += `\n--- File: ${filePath} ---\n${content}\n`;
-        } catch (err) {
-          filesContext += `\n--- File: ${filePath} (Could not read: ${err.message}) ---\n`;
-        }
-      }
-    }
-
-    // --- STEP 3: Get final solution using content generation ---
-    spinner.text = 'Omni is thinking...';
-
-    // Build the contents array including history
-    const contents = [];
-    
-    // Add history turns (Gemini API expects role 'user' and 'model')
-    chatHistory.forEach(turn => {
-      contents.push({
-        role: turn.role,
-        parts: [{ text: turn.text }]
-      });
-    });
-
-    // Add current turn prompt with the file contexts injected
-    const currentPromptWithContext = `
-Workspace files:
-${filesSummary}
-
-Contents of requested files:
-${filesContext || 'No files were requested/read.'}
-
-User prompt:
-"${userPrompt}"
-`;
-
-    contents.push({
-      role: 'user',
-      parts: [{ text: currentPromptWithContext }]
-    });
-
-    const ai = getAI();
-    const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
-      contents: contents,
-      config: {
-        systemInstruction: `You are Omni, an agentic terminal developer.
-Solve the user's task. You can explain the solution, propose file creations/edits, or execute shell commands.
-Your workspace OS is ${osType} and current directory is ${cwd}.
-
-You MUST respond ONLY with a JSON object in the following format:
-{
-  "explanation": "Markdown text explaining your solution, answers, or changes.",
-  "filesToWrite": [
-    {
-      "path": "relative/path/to/file",
-      "content": "Full new file content. For modifications, provide the entire file content."
-    }
-  ],
-  "commandsToRun": [
-    {
-      "command": "terminal command to run",
-      "explanation": "brief explanation of what this command does"
-    }
-  ]
-}`,
-        responseMimeType: 'application/json'
-      }
-    });
 
     spinner.stop();
 
-    const solution = JSON.parse(response.text);
-
-    // Print the explanation
-    console.log('\n' + chalk.blue.bold('━'.repeat(50)));
-    console.log(solution.explanation);
-    console.log(chalk.blue.bold('━'.repeat(50)) + '\n');
-
-    // --- STEP 4: Handle File Writes ---
-    if (solution.filesToWrite && solution.filesToWrite.length > 0) {
-      console.log(chalk.yellow.bold('Proposed File Changes:'));
-      for (const fileEdit of solution.filesToWrite) {
-        const fileExists = fs.existsSync(path.resolve(cwd, fileEdit.path));
-        console.log(`  - [${fileExists ? 'MODIFY' : 'CREATE'}] ${chalk.green(fileEdit.path)}`);
-      }
-      console.log();
-
-      const answers = await inquirer.prompt([
-        {
-          type: 'confirm',
-          name: 'confirmWrite',
-          message: 'Apply these file changes?',
-          default: true
-        }
-      ]);
-
-      if (answers.confirmWrite) {
-        for (const fileEdit of solution.filesToWrite) {
-          writeFileContent(fileEdit.path, fileEdit.content, cwd);
-          console.log(chalk.green(`  Wrote: ${fileEdit.path}`));
-        }
-        console.log(chalk.green('Files updated successfully.\n'));
-      } else {
-        console.log(chalk.yellow('File changes skipped.\n'));
-      }
+    let decision;
+    try {
+      decision = JSON.parse(responseText);
+    } catch (e) {
+      console.log(chalk.red(`Failed to parse AI JSON decision: ${responseText}`));
+      break;
     }
 
-    // --- STEP 5: Handle Command Executions ---
-    if (solution.commandsToRun && solution.commandsToRun.length > 0) {
-      console.log(chalk.yellow.bold('Proposed Commands:'));
-      solution.commandsToRun.forEach((cmdObj, idx) => {
-        console.log(`  ${idx + 1}. Command: ${chalk.yellow(cmdObj.command)}`);
-        console.log(`     Explanation: ${cmdObj.explanation}`);
-      });
-      console.log();
+    console.log(chalk.blue.bold(`\n[Thought] `) + chalk.white(decision.thought));
 
-      for (const cmdObj of solution.commandsToRun) {
+    if (!decision.toolCall || !decision.toolCall.name) {
+      console.log(chalk.red("No tool call specified. Halted."));
+      break;
+    }
+
+    const { name, arguments: args } = decision.toolCall;
+    let result = '';
+
+    console.log(chalk.cyan.bold(`[Tool Call] `) + chalk.yellow(`${name}(${JSON.stringify(args || {})})`));
+
+    try {
+      if (name === 'read_file') {
+        const fileContent = readFileContent(args.path, cwd);
+        result = `File read successfully. Content:\n${fileContent}`;
+        console.log(chalk.green(`✓ Read file: ${args.path}`));
+      } 
+      else if (name === 'write_file') {
+        const fileExists = fs.existsSync(path.resolve(cwd, args.path));
+        console.log(chalk.yellow(`\nProposed File Write: [${fileExists ? 'MODIFY' : 'CREATE'}] ${args.path}`));
+        
+        const confirm = await inquirer.prompt([{
+          type: 'confirm',
+          name: 'ok',
+          message: `Write this file?`,
+          default: true
+        }]);
+
+        if (confirm.ok) {
+          writeFileContent(args.path, args.content, cwd);
+          result = `File ${args.path} written successfully.`;
+          console.log(chalk.green(`✓ Wrote file: ${args.path}`));
+        } else {
+          result = `User declined writing file: ${args.path}`;
+          console.log(chalk.red(`✗ Refused file write.`));
+        }
+      } 
+      else if (name === 'run_command') {
         try {
-          await executeCommand(cmdObj.command, {
-            explanation: cmdObj.explanation,
+          const cmdResult = await executeCommand(args.command, {
+            explanation: args.explanation,
             autoApprove: false
           });
+          result = `Command executed successfully. Exit code: ${cmdResult.code}.\nStdout:\n${cmdResult.stdout}\nStderr:\n${cmdResult.stderr}`;
         } catch (err) {
           if (err.message === 'USER_CANCELLED') {
-            console.log(chalk.yellow('Halted execution.'));
-            break;
+            result = `Command execution declined by user.`;
           } else {
-            console.log(chalk.red(`Command failed: ${err.message}`));
-            try {
-              console.log(chalk.cyan('Troubleshooting...'));
-              const tsPrompt = `The command "${cmdObj.command}" failed with error:\n${err.stderr || err.message}\nProvide brief advice to fix.`;
-              const tsText = await getGeminiResponse(tsPrompt, {
-                systemInstruction: "You are a troubleshooting assistant. Keep it short."
-              });
-              console.log(chalk.red.bold('Troubleshooting Suggestion:\n') + tsText);
-            } catch (e) {}
-            break;
+            result = `Command failed. Code: ${err.code}.\nStdout:\n${err.stdout}\nStderr:\n${err.stderr}`;
           }
         }
+      } 
+      else if (name === 'list_dir') {
+        const fullPath = path.resolve(cwd, args.path || '.');
+        const files = fs.readdirSync(fullPath);
+        result = `Files in ${args.path || '.'}:\n${files.join('\n')}`;
+        console.log(chalk.green(`✓ Listed directory: ${args.path || '.'}`));
+      } 
+      else if (name === 'finish') {
+        finished = true;
+        result = args.message;
+        console.log('\n' + chalk.green.bold('━'.repeat(50)));
+        console.log(chalk.green.bold('Task Finished:'));
+        console.log(chalk.white(args.message));
+        console.log(chalk.green.bold('━'.repeat(50)) + '\n');
+      } 
+      else {
+        result = `Unknown tool: ${name}`;
+        console.log(chalk.red(`✗ Unknown tool: ${name}`));
       }
+    } catch (err) {
+      result = `Error executing tool ${name}: ${err.message}`;
+      console.log(chalk.red(`✗ Tool Error: ${err.message}`));
     }
 
-    return solution.explanation;
-
-  } catch (error) {
-    if (spinner) spinner.stop();
-    if (error.message === 'API_KEY_MISSING') {
-      console.log(chalk.red.bold('\nError: Gemini API Key is not configured.'));
-      console.log(`Please run: ${chalk.yellow('omni config')} to set your API key.`);
-    } else {
-      console.log(chalk.red.bold('\nAn error occurred:'));
-      console.log(chalk.red(error.stack || error.message));
-    }
-    throw error;
+    lastResultText = result;
+    agentSessionHistory.push({
+      thought: decision.thought,
+      tool: name,
+      result: result
+    });
   }
+
+  if (turn >= maxTurns) {
+    console.log(chalk.yellow(`\nSafety limit of ${maxTurns} turns reached. Halting agent loop.\n`));
+  }
+
+  const lastStep = agentSessionHistory[agentSessionHistory.length - 1];
+  return lastStep ? lastStep.result : "Task completed.";
 }
